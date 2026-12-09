@@ -30,6 +30,11 @@ bool scores_submit(int level, float seconds, const char *who);
 void scores_load_initials(char out[3]);
 void scores_save_initials(const char *in);
 
+// Saved campaign progress: 0-based stage index to resume at on the next boot.
+// Defaults to 0 and resets to 0 whenever `set_id` changes.
+int  scores_load_progress(void);
+void scores_save_progress(int level);
+
 #ifdef __cplusplus
 }
 #endif

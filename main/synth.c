@@ -1,6 +1,7 @@
 #include "synth.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define MAX_VOICES 12
@@ -50,10 +51,10 @@ static voice_t  s_voices[MAX_VOICES];
 static uint32_t s_rate = 22050;
 static float    s_dt   = 1.0f / 22050.0f;
 
-static float s_tension;
-static bool  s_hb_enabled = true;
-static float s_hb_clock;
-static bool  s_hb_running;
+static _Atomic float s_tension;
+static _Atomic bool  s_hb_enabled = true;
+static float         s_hb_clock;
+static bool          s_hb_running;
 
 // --- Music ------------------------------------------------------------------
 // A slow bed in D minor: a low drone that never resolves, a sparse heartbeat-
@@ -64,7 +65,7 @@ static bool  s_hb_running;
 #define MUSIC_STEPS    4                 // sixteenth notes per beat
 #define DRONE_COUNT    4
 
-static bool  s_music_enabled;
+static _Atomic bool s_music_enabled;
 static float s_music_gain;               // smoothed toward the target
 static float s_duck = 1.0f;              // music dip while an alarm rings
 static float s_drone_phase[DRONE_COUNT];
@@ -85,8 +86,8 @@ static inline float frand(void)
 }
 
 // SPSC ring: the game thread writes s_q_head, the audio thread reads s_q_tail.
-static volatile uint8_t  s_q[SFX_QUEUE];
-static volatile uint32_t s_q_head, s_q_tail;
+static uint8_t          s_q[SFX_QUEUE];
+static _Atomic uint32_t s_q_head, s_q_tail;
 
 void synth_init(uint32_t sample_rate)
 {
@@ -101,10 +102,11 @@ void synth_init(uint32_t sample_rate)
     s_rate = sample_rate ? sample_rate : 22050;
     s_dt   = 1.0f / (float)s_rate;
 
-    s_tension    = 0.0f;
+    atomic_store_explicit(&s_tension, 0.0f, memory_order_relaxed);
     s_hb_clock   = 0.0f;
     s_hb_running = false;
-    s_q_head = s_q_tail = 0;
+    atomic_store_explicit(&s_q_head, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s_q_tail, 0u, memory_order_relaxed);
 
     // A4, D5 (the root), A5 detuned a hair for slow beating, and an Eb5 that
     // only fades in under tension to sour the root into a minor second.
@@ -126,19 +128,26 @@ void synth_set_tension(float t)
 {
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    s_tension = t;
+    atomic_store_explicit(&s_tension, t, memory_order_relaxed);
 }
 
-void synth_set_heartbeat_enabled(bool enabled) { s_hb_enabled = enabled; }
-void synth_set_music_enabled(bool enabled)     { s_music_enabled = enabled; }
+void synth_set_heartbeat_enabled(bool enabled)
+{
+    atomic_store_explicit(&s_hb_enabled, enabled, memory_order_relaxed);
+}
+
+void synth_set_music_enabled(bool enabled)
+{
+    atomic_store_explicit(&s_music_enabled, enabled, memory_order_relaxed);
+}
 
 void synth_sfx(sfx_t sfx)
 {
-    const uint32_t head = s_q_head;
+    const uint32_t head = atomic_load_explicit(&s_q_head, memory_order_relaxed);
     const uint32_t next = (head + 1u) % SFX_QUEUE;
-    if (next == s_q_tail) return;   // full: drop rather than block audio
+    if (next == atomic_load_explicit(&s_q_tail, memory_order_acquire)) return;   // full: drop rather than block audio
     s_q[head] = (uint8_t)sfx;
-    s_q_head  = next;
+    atomic_store_explicit(&s_q_head, next, memory_order_release);
 }
 
 static void voice_start(vshape_t shape, float f0, float f1, float amp,
@@ -219,17 +228,17 @@ static void fire(sfx_t sfx)
 // A heartbeat is two thumps, not one: a loud "lub" and a softer "dub" close
 // behind. Rate and volume both climb with tension, which makes the alert meter
 // legible without looking at it.
-static void heartbeat_tick(float dt)
+static void heartbeat_tick(float dt, float tension, bool hb_enabled)
 {
-    if (!s_hb_enabled || s_tension <= 0.02f) {
+    if (!hb_enabled || tension <= 0.02f) {
         s_hb_clock   = 0.0f;
         s_hb_running = false;
         return;
     }
 
-    const float bpm    = 52.0f + s_tension * 116.0f;
+    const float bpm    = 52.0f + tension * 116.0f;
     const float period = 60.0f / bpm;
-    const float gain   = 0.16f + s_tension * 0.46f;
+    const float gain   = 0.16f + tension * 0.46f;
     const float dub_at = period * 0.30f;
 
     if (!s_hb_running) {
@@ -253,9 +262,9 @@ static void heartbeat_tick(float dt)
 
 // Sequencer: fires the sparse musical events. Sixteenth-note resolution, but
 // almost every step is deliberately silent.
-static void music_tick(float dt)
+static void music_tick(float dt, float tension, bool music_enabled)
 {
-    const float target = s_music_enabled ? 1.0f : 0.0f;
+    const float target = music_enabled ? 1.0f : 0.0f;
     s_music_gain += (target - s_music_gain) * 0.06f;   // slow fade in/out
     s_duck += (1.0f - s_duck) * 0.05f;                 // ~0.5s recovery
     if (s_music_gain < 0.001f) return;
@@ -280,8 +289,8 @@ static void music_tick(float dt)
             voice_start(V_HARM, 220.00f, 208.0f, 0.095f * g, 0.45f, 4.5f);
         }
         // Under pressure an off-beat eighth creeps in and doubles the pulse.
-        if (s_tension > 0.35f && sub == 2 && (beat % 2) == 1) {
-            voice_start(V_HARM, 293.66f, 285.0f, 0.070f * g * s_tension, 0.22f, 7.0f);
+        if (tension > 0.35f && sub == 2 && (beat % 2) == 1) {
+            voice_start(V_HARM, 293.66f, 285.0f, 0.070f * g * tension, 0.22f, 7.0f);
         }
         // A bell every four bars, picked pseudo-randomly from the scale.
         if (s_step == 0) {
@@ -291,7 +300,7 @@ static void music_tick(float dt)
     }
 }
 
-static inline float drone_sample(void)
+static inline float drone_sample(float tension)
 {
     if (s_music_gain < 0.001f) return 0.0f;
 
@@ -304,12 +313,14 @@ static inline float drone_sample(void)
     static const float amp[DRONE_COUNT] = { 0.030f, 0.020f, 0.015f, 0.018f };
 
     for (int i = 0; i < DRONE_COUNT; i++) {
+        // The fourth voice is the minor second; it only exists when things
+        // are going badly, which is where the unease comes from.
+        if (i == 3 && tension <= 0.001f) continue;
+
         s_drone_phase[i] += s_drone_dphase[i];
         if (s_drone_phase[i] >= 1.0f) s_drone_phase[i] -= 1.0f;
 
-        // The fourth voice is the minor second; it only exists when things
-        // are going badly, which is where the unease comes from.
-        const float a = (i == 3) ? amp[i] * s_tension : amp[i];
+        const float a = (i == 3) ? amp[i] * tension : amp[i];
 
         // Harmonics rather than a bare sine: an organ-like pad reads as
         // ominous instead of as a test tone, and it puts most of the energy
@@ -348,17 +359,24 @@ static inline float voice_sample(voice_t *v)
 
 void synth_render(int16_t *out, int frames)
 {
-    while (s_q_tail != s_q_head) {
-        fire((sfx_t)s_q[s_q_tail]);
-        s_q_tail = (s_q_tail + 1u) % SFX_QUEUE;
+    uint32_t tail = atomic_load_explicit(&s_q_tail, memory_order_relaxed);
+    const uint32_t head = atomic_load_explicit(&s_q_head, memory_order_acquire);
+    while (tail != head) {
+        fire((sfx_t)s_q[tail]);
+        tail = (tail + 1u) % SFX_QUEUE;
     }
+    atomic_store_explicit(&s_q_tail, tail, memory_order_release);
+
+    const float tension       = atomic_load_explicit(&s_tension, memory_order_relaxed);
+    const bool  hb_enabled    = atomic_load_explicit(&s_hb_enabled, memory_order_relaxed);
+    const bool  music_enabled = atomic_load_explicit(&s_music_enabled, memory_order_relaxed);
 
     const float block_dt = (float)frames * s_dt;
-    heartbeat_tick(block_dt);
-    music_tick(block_dt);
+    heartbeat_tick(block_dt, tension, hb_enabled);
+    music_tick(block_dt, tension, music_enabled);
 
     for (int i = 0; i < frames; i++) {
-        float mix = drone_sample();
+        float mix = drone_sample(tension);
         for (int v = 0; v < MAX_VOICES; v++) {
             if (s_voices[v].active) mix += voice_sample(&s_voices[v]);
         }

@@ -28,32 +28,68 @@ esp_err_t touch_init(void)
     return err;
 }
 
-// Returns true and fills x/y if a contact is present.
-static bool read_point(int16_t *x, int16_t *y)
+typedef enum {
+    TOUCH_UP = 0,
+    TOUCH_DOWN,
+    TOUCH_ERR,
+} touch_read_t;
+
+// Reads the first contact point, distinguishing a clean lift from a bus error
+// or out-of-range coordinate so transient glitches do not mimic a release.
+static touch_read_t read_point(int16_t *x, int16_t *y)
 {
-    if (!s_dev) return false;
+    if (!s_dev) return TOUCH_UP;
 
     uint8_t reg = 0x02, buf[5];
     // 8ms, not 20: this runs inside the frame loop, and at 50fps a wedged
     // controller holding the bus for 20ms would halve the framerate rather
     // than simply dropping one sample.
     if (i2c_master_transmit_receive(s_dev, &reg, 1, buf, sizeof(buf), 8) != ESP_OK) {
-        return false;
+        return TOUCH_ERR;
     }
-    if ((buf[0] & 0x0F) == 0) return false;
+    if ((buf[0] & 0x0F) == 0) return TOUCH_UP;
 
-    *x = (int16_t)(((buf[1] & 0x0F) << 8) | buf[2]);
-    *y = (int16_t)(((buf[3] & 0x0F) << 8) | buf[4]);
+    const int16_t px = (int16_t)(((buf[1] & 0x0F) << 8) | buf[2]);
+    const int16_t py = (int16_t)(((buf[3] & 0x0F) << 8) | buf[4]);
 
     // Guard against the occasional garbage frame during finger lift.
-    if (*x >= LCD_H_RES || *y >= LCD_V_RES) return false;
-    return true;
+    if (px >= LCD_H_RES || py >= LCD_V_RES) return TOUCH_ERR;
+
+    *x = px;
+    *y = py;
+    return TOUCH_DOWN;
 }
 
 void touch_poll(touch_state_t *st, uint32_t now_ms)
 {
+    static int s_err_run = 0;
+
     int16_t x = 0, y = 0;
-    const bool down_now = read_point(&x, &y);
+    const touch_read_t res = read_point(&x, &y);
+
+    bool down_now = false;
+    switch (res) {
+    case TOUCH_DOWN:
+        s_err_run = 0;
+        down_now = true;
+        break;
+    case TOUCH_UP:
+        s_err_run = 0;
+        down_now = false;
+        break;
+    case TOUCH_ERR:
+        // Hold the last contact across up to two dropped frames so a transient
+        // I2C timeout or lift-edge garbage sample never fires a phantom release
+        // (which throws a bomb). Longer runs mean the chip is gone: release.
+        if (st->down && ++s_err_run <= 2) {
+            x = st->x;
+            y = st->y;
+            down_now = true;
+        } else {
+            down_now = false;
+        }
+        break;
+    }
 
     st->pressed  = down_now && !st->down;
     st->released = !down_now && st->down;

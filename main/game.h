@@ -40,8 +40,8 @@ extern "C" {
 // Speed rises continuously with tilt angle rather than stepping between a
 // walk and a run: a slight lean creeps, a hard lean sprints. The exponent
 // keeps fine control near neutral while letting a steep tilt really move.
-#define PLAYER_MAX_SPEED  205.0f      // px/s at full tilt
-#define PLAYER_SPEED_CURVE 1.60f      // >1 = precise when gentle, steep at the top
+#define PLAYER_MAX_SPEED  256.0f      // px/s at full tilt
+#define PLAYER_SPEED_CURVE 1.85f      // >1 = precise when gentle, steep at the top
 #define SPRINT_THRESHOLD  0.72f       // tilt magnitude past which you are LOUD
 
 #define GUARD_R           6.0f
@@ -155,6 +155,13 @@ typedef struct {
     float               ix, iy;       // point being investigated
     bool                sees_player;
     const guard_def_t  *def;
+
+    // Single-step BFS cache: avoids re-flooding the grid every frame while
+    // the guard and its target stay on the same tiles.
+    int8_t              path_sx, path_sy;
+    int8_t              path_gx, path_gy;
+    int8_t              path_nx, path_ny;
+    bool                path_valid;
 } guard_t;
 
 typedef struct { float x, y; bool active; float pulse; } hostage_t;
@@ -189,6 +196,7 @@ typedef struct {
     phase_t            phase;
     float              phase_t;
     int                level_idx;
+    int                start_level;   // persisted resume stage (0-based)
     const level_def_t *lvl;
 
     uint8_t   tiles[GRID_H][GRID_W];
@@ -235,6 +243,7 @@ bool  g_tile_solid(const game_t *g, int tx, int ty);
 bool  g_solid_at(const game_t *g, float x, float y);
 bool  g_line_clear(const game_t *g, float x0, float y0, float x1, float y1);
 float g_ray_march(const game_t *g, float ox, float oy, float ang, float max_d);
+float g_ray_march_dir(const game_t *g, float ox, float oy, float cs, float sn, float max_d);
 void  g_emit_noise(game_t *g, float x, float y, int radius_tiles);
 void  g_spawn_burst(game_t *g, float x, float y, uint16_t col, int n, float speed);
 

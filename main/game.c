@@ -13,6 +13,8 @@ bool g_tile_solid(const game_t *g, int tx, int ty)
 
 bool g_solid_at(const game_t *g, float x, float y)
 {
+    // Guard against negative truncation toward zero: (-1.0f / TILE) casts to 0.
+    if (x < 0.0f || y < 0.0f) return true;
     return g_tile_solid(g, (int)(x / TILE), (int)(y / TILE));
 }
 
@@ -20,8 +22,8 @@ bool g_solid_at(const game_t *g, float x, float y)
 // never squeeze diagonally between two touching wall corners.
 bool g_line_clear(const game_t *g, float x0, float y0, float x1, float y1)
 {
-    int tx = (int)(x0 / TILE), ty = (int)(y0 / TILE);
-    const int tx1 = (int)(x1 / TILE), ty1 = (int)(y1 / TILE);
+    int tx = (int)floorf(x0 / TILE), ty = (int)floorf(y0 / TILE);
+    const int tx1 = (int)floorf(x1 / TILE), ty1 = (int)floorf(y1 / TILE);
 
     const float dx = x1 - x0, dy = y1 - y0;
     const int stepx = (dx > 0) ? 1 : -1, stepy = (dy > 0) ? 1 : -1;
@@ -45,18 +47,62 @@ bool g_line_clear(const game_t *g, float x0, float y0, float x1, float y1)
     return true;
 }
 
+// Exact Amanatides-Woo tile DDA along unit direction (cs, sn), capped at max_d.
+// Used to clip the drawn vision cone against walls without fixed-step aliasing.
+float g_ray_march_dir(const game_t *g, float ox, float oy,
+                      float cs, float sn, float max_d)
+{
+    if (max_d <= 0.0f) return 0.0f;
+
+    int tx = (int)floorf(ox / TILE);
+    int ty = (int)floorf(oy / TILE);
+    if (g_tile_solid(g, tx, ty)) return 0.0f;
+
+    const int stepx = (cs > 0.0f) ? 1 : -1;
+    const int stepy = (sn > 0.0f) ? 1 : -1;
+
+    float t_delta_x, t_max_x;
+    if (fabsf(cs) > 1e-6f) {
+        const float inv = 1.0f / fabsf(cs);
+        t_delta_x = (float)TILE * inv;
+        t_max_x   = ((cs > 0.0f) ? ((tx + 1) * TILE - ox) : (ox - tx * TILE)) * inv;
+    } else {
+        t_delta_x = 1e30f;
+        t_max_x   = 1e30f;
+    }
+
+    float t_delta_y, t_max_y;
+    if (fabsf(sn) > 1e-6f) {
+        const float inv = 1.0f / fabsf(sn);
+        t_delta_y = (float)TILE * inv;
+        t_max_y   = ((sn > 0.0f) ? ((ty + 1) * TILE - oy) : (oy - ty * TILE)) * inv;
+    } else {
+        t_delta_y = 1e30f;
+        t_max_y   = 1e30f;
+    }
+
+    float t = 0.0f;
+    while (t < max_d) {
+        if (t_max_x < t_max_y) {
+            t = t_max_x;
+            t_max_x += t_delta_x;
+            tx += stepx;
+        } else {
+            t = t_max_y;
+            t_max_y += t_delta_y;
+            ty += stepy;
+        }
+        if (t >= max_d) return max_d;
+        if (g_tile_solid(g, tx, ty)) return (t > 0.0f) ? t : 0.0f;
+    }
+    return max_d;
+}
+
 // Distance to the first wall along `ang`, capped at max_d. Used to clip the
 // drawn vision cone against geometry.
 float g_ray_march(const game_t *g, float ox, float oy, float ang, float max_d)
 {
-    const float cs = cosf(ang), sn = sinf(ang);
-    const float step = 2.0f;
-    for (float d = 0.0f; d < max_d; d += step) {
-        if (g_solid_at(g, ox + cs * d, oy + sn * d)) {
-            return (d > step) ? d - step : 0.0f;
-        }
-    }
-    return max_d;
+    return g_ray_march_dir(g, ox, oy, cosf(ang), sinf(ang), max_d);
 }
 
 // ---- Noise ----------------------------------------------------------------
@@ -70,7 +116,7 @@ void g_emit_noise(game_t *g, float x, float y, int radius_tiles)
 
     memset(dist, -1, sizeof(dist));
 
-    const int sx = (int)(x / TILE), sy = (int)(y / TILE);
+    const int sx = (int)floorf(x / TILE), sy = (int)floorf(y / TILE);
     if (sx < 0 || sy < 0 || sx >= GRID_W || sy >= GRID_H) return;
     if (g_tile_solid(g, sx, sy)) return;
 
@@ -99,7 +145,7 @@ void g_emit_noise(game_t *g, float x, float y, int radius_tiles)
     for (int i = 0; i < g->guard_count; i++) {
         guard_t *gd = &g->guards[i];
         if (gd->mode == GM_CHASE) continue;   // already has a better target
-        const int gx = (int)(gd->x / TILE), gy = (int)(gd->y / TILE);
+        const int gx = (int)floorf(gd->x / TILE), gy = (int)floorf(gd->y / TILE);
         if (gx < 0 || gy < 0 || gx >= GRID_W || gy >= GRID_H) continue;
         if (dist[gy][gx] < 0) continue;
 
@@ -186,14 +232,16 @@ void g_spawn_burst(game_t *g, float x, float y, uint16_t col, int n, float speed
 
 static void particles_update(game_t *g, float dt)
 {
+    // Frame-rate independent damping: matches 0.90x per frame at 60 Hz.
+    const float damp = expf(-6.32f * dt);
     for (int i = 0; i < MAX_PARTICLES; i++) {
         particle_t *p = &g->parts[i];
         if (p->life <= 0.0f) continue;
         p->life -= dt;
         p->x += p->vx * dt;
         p->y += p->vy * dt;
-        p->vx *= 0.90f;
-        p->vy *= 0.90f;
+        p->vx *= damp;
+        p->vy *= damp;
     }
 }
 
@@ -209,6 +257,7 @@ void game_load_level(game_t *g, int idx)
     g->lvl       = L;
 
     memset(g->tiles, 0, sizeof(g->tiles));
+    memset(&g->player, 0, sizeof(g->player));
     memset(g->hostages, 0, sizeof(g->hostages));
     memset(g->parts, 0, sizeof(g->parts));
     g->hostage_count = 0;
@@ -262,13 +311,14 @@ void game_load_level(game_t *g, int idx)
                             (float)(gd->wx[gu->wp] - gd->wx[0]));
     }
 
-    g->bombs_left = L->bombs;
-    g->exit_open  = (g->hostage_count == 0);
-    g->exit_anim  = 0.0f;
-    g->menu_open  = false;
-    g->level_time = 0.0f;
-    g->flash      = 0.0f;
-    g->max_alert  = 0.0f;
+    g->bombs_left   = L->bombs;
+    g->exit_open    = (g->hostage_count == 0);
+    g->exit_anim    = 0.0f;
+    g->reveal_paths = false;
+    g->menu_open    = false;
+    g->level_time   = 0.0f;
+    g->flash        = 0.0f;
+    g->max_alert    = 0.0f;
     memset(&g->bomb, 0, sizeof(g->bomb));
 
     g->phase   = GS_BRIEF;
@@ -290,22 +340,29 @@ void game_init(game_t *g)
 // ---- Player ---------------------------------------------------------------
 
 // Axis-separated sweep: resolve X then Y so sliding along a wall feels smooth
-// instead of sticking on corners.
+// instead of sticking on corners. Sub-step moves above 2px so high sprint
+// speeds still hug walls cleanly and slip into 1-tile doorways without snagging.
 static void move_player(game_t *g, float dx, float dy)
 {
     player_t *p = &g->player;
     const float r = PLAYER_R;
+    const float m = fmaxf(fabsf(dx), fabsf(dy));
+    const int steps = (m > 2.0f) ? (int)ceilf(m / 2.0f) : 1;
+    const float sx = dx / (float)steps;
+    const float sy = dy / (float)steps;
 
-    float nx = p->x + dx;
-    if (!g_solid_at(g, nx - r, p->y - r) && !g_solid_at(g, nx + r, p->y - r) &&
-        !g_solid_at(g, nx - r, p->y + r) && !g_solid_at(g, nx + r, p->y + r)) {
-        p->x = nx;
-    }
+    for (int i = 0; i < steps; i++) {
+        const float nx = p->x + sx;
+        if (!g_solid_at(g, nx - r, p->y - r) && !g_solid_at(g, nx + r, p->y - r) &&
+            !g_solid_at(g, nx - r, p->y + r) && !g_solid_at(g, nx + r, p->y + r)) {
+            p->x = nx;
+        }
 
-    float ny = p->y + dy;
-    if (!g_solid_at(g, p->x - r, ny - r) && !g_solid_at(g, p->x + r, ny - r) &&
-        !g_solid_at(g, p->x - r, ny + r) && !g_solid_at(g, p->x + r, ny + r)) {
-        p->y = ny;
+        const float ny = p->y + sy;
+        if (!g_solid_at(g, p->x - r, ny - r) && !g_solid_at(g, p->x + r, ny - r) &&
+            !g_solid_at(g, p->x - r, ny + r) && !g_solid_at(g, p->x + r, ny + r)) {
+            p->y = ny;
+        }
     }
 }
 
@@ -313,17 +370,20 @@ static void update_player(game_t *g, float dt, const game_input_t *in)
 {
     player_t *p = &g->player;
 
-    float mag = sqrtf(in->mx * in->mx + in->my * in->my);
-    if (mag > 1.0f) mag = 1.0f;
+    const float raw_mag = sqrtf(in->mx * in->mx + in->my * in->my);
+    const float mag     = (raw_mag > 1.0f) ? 1.0f : raw_mag;
 
     p->sprinting = (mag >= SPRINT_THRESHOLD);
-    const float speed = PLAYER_MAX_SPEED * powf(mag, PLAYER_SPEED_CURVE);
-    p->speed = speed;
 
     if (mag > 0.05f) {
-        const float ux = in->mx / (mag > 0.0001f ? mag : 1.0f);
-        const float uy = in->my / (mag > 0.0001f ? mag : 1.0f);
+        const float speed = PLAYER_MAX_SPEED * powf(mag, PLAYER_SPEED_CURVE);
+        p->speed = speed;
+        // Normalise by raw_mag so un-clamped diagonal inputs cannot exceed speed.
+        const float ux = in->mx / raw_mag;
+        const float uy = in->my / raw_mag;
         move_player(g, ux * speed * dt, uy * speed * dt);
+    } else {
+        p->speed = 0.0f;
     }
 
     // Footsteps only carry while sprinting - walking is free.
@@ -369,6 +429,46 @@ static void update_player(game_t *g, float dt, const game_input_t *in)
 
 // ---- Bomb -----------------------------------------------------------------
 
+// Pull a tap inside a wall back along the throw line to the nearest walkable
+// floor so the bomb always bursts and floods sound instead of fizzling.
+static void snap_bomb_target(const game_t *g, float sx, float sy,
+                             float *tx, float *ty)
+{
+    const float min_x = (float)TILE, max_x = (float)((GRID_W - 1) * TILE - 1);
+    const float min_y = (float)TILE, max_y = (float)((GRID_H - 1) * TILE - 1);
+
+    float x = *tx, y = *ty;
+    if (x < min_x) x = min_x;
+    if (x > max_x) x = max_x;
+    if (y < min_y) y = min_y;
+    if (y > max_y) y = max_y;
+
+    if (!g_solid_at(g, x, y)) {
+        *tx = x;
+        *ty = y;
+        return;
+    }
+
+    const float dx = sx - x, dy = sy - y;
+    const float dist = sqrtf(dx * dx + dy * dy);
+    if (dist > 0.001f) {
+        const float step = 4.0f;
+        const float ux = dx / dist, uy = dy / dist;
+        for (float d = step; d < dist; d += step) {
+            const float px = x + ux * d;
+            const float py = y + uy * d;
+            if (!g_solid_at(g, px, py)) {
+                *tx = px;
+                *ty = py;
+                return;
+            }
+        }
+    }
+
+    *tx = sx;
+    *ty = sy;
+}
+
 static void update_bomb(game_t *g, float dt, const game_input_t *in)
 {
     bomb_t *b = &g->bomb;
@@ -380,6 +480,7 @@ static void update_bomb(game_t *g, float dt, const game_input_t *in)
         b->sy = b->y = g->player.y;
         b->tx        = in->tx;
         b->ty        = in->ty;
+        snap_bomb_target(g, b->sx, b->sy, &b->tx, &b->ty);
         b->t         = 0.0f;
         b->ring      = 0.0f;
         b->ring_life = 0.0f;
@@ -449,7 +550,7 @@ void game_update(game_t *g, float dt, const game_input_t *in)
 
     case GS_TITLE:
         if (in->tap && g->phase_t > 0.4f) {
-            game_load_level(g, 0);
+            game_load_level(g, g->start_level);
         }
         return;
 
@@ -482,8 +583,9 @@ void game_update(game_t *g, float dt, const game_input_t *in)
 
     case GS_WIN:
         if (in->tap && g->phase_t > 0.6f) {
-            g->phase   = GS_TITLE;
-            g->phase_t = 0.0f;
+            g->start_level = 0;
+            g->phase       = GS_TITLE;
+            g->phase_t     = 0.0f;
         }
         return;
 
@@ -516,6 +618,7 @@ void game_update(game_t *g, float dt, const game_input_t *in)
             g->flash   = 1.0f;
             g->events |= EV_CAUGHT;
             g_spawn_burst(g, g->player.x, g->player.y, COL_ALERT, 16, 120.0f);
+            break;
         }
     }
 

@@ -55,6 +55,19 @@ void gfx_fill_circle (gfx_surf_t *s, int cx, int cy, int r, uint16_t c);
 void gfx_blend_circle(gfx_surf_t *s, int cx, int cy, int r, uint16_t c, uint32_t a);
 void gfx_ring        (gfx_surf_t *s, int cx, int cy, int r, int t, uint16_t c, uint32_t a);
 
+// Alpha-blended quarter-circle ring arc in one quadrant relative to (ccx, ccy).
+// qx, qy are each -1 or +1 selecting strictly disjoint half-planes so adjacent
+// straight segments and quadrants never double-blend:
+//   qx < 0 => x < ccx,   qx > 0 => x >= ccx
+//   qy < 0 => y < ccy,   qy > 0 => y >= ccy
+// Pixels are drawn for radii in [ri, ro) and clipped to the first `frac` (0..1)
+// of the 90-degree sweep: if sweep_from_horiz is true, frac=0 starts at the
+// horizontal axis (dy near 0) and sweeps toward the vertical axis (dx near 0);
+// if false, it starts at the vertical axis and sweeps toward the horizontal.
+void gfx_arc_quadrant(gfx_surf_t *s, int ccx, int ccy, int ri, int ro,
+                      int qx, int qy, bool sweep_from_horiz, float frac,
+                      uint16_t c, uint32_t a);
+
 void gfx_line      (gfx_surf_t *s, int x0, int y0, int x1, int y1, uint16_t c);
 void gfx_line_thick(gfx_surf_t *s, int x0, int y0, int x1, int y1, int t, uint16_t c);
 

@@ -153,7 +153,7 @@ separate arming step. Quit returns to the initials screen, so the next person
 to pick the board up enters their own rather than inheriting the last one.
 
 Speed is a continuous function of tilt angle, not a walk/run toggle: a slight
-lean creeps, a hard lean sprints at 205 px/s. Past `SPRINT_THRESHOLD` your
+lean creeps, a hard lean sprints at 256 px/s. Past `SPRINT_THRESHOLD` your
 footsteps start carrying, so the fastest route is rarely the quiet one.
 
 Tilt is measured relative to a captured neutral, so you can play at any

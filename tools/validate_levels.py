@@ -20,7 +20,7 @@ src_nc = re.sub(r"//[^\n]*", "", src)
 blocks = re.findall(r"\{\s*\.name\s*=\s*\"(.*?)\".*?\.rows\s*=\s*\{(.*?)\},\s*\.guards\s*=\s*\{(.*?)\},\s*\.guard_count\s*=\s*(\d+)", src_nc, re.S)
 
 if not blocks:
-    sys.exit("FAIL: no levels parsed out of main/level.c")
+    sys.exit(f"FAIL: no levels parsed out of {', '.join(paths)}")
 
 def bfs(grid, start):
     seen = {start}

@@ -25,24 +25,45 @@ static void turn_toward(guard_t *gd, float target, float rate, float dt)
 // different BFS that stopped as soon as the start tile was *assigned* rather
 // than dequeued, so it could pick a worse neighbour and walk a route that did
 // not match the line the overlay drew.
-static bool step_dir(const game_t *g, float fx, float fy, float tx, float ty,
+static bool step_dir(const game_t *g, guard_t *gd, float tx, float ty,
                      float *out_dx, float *out_dy)
 {
-    const int sx = (int)(fx / TILE), sy = (int)(fy / TILE);
-    const int gx = (int)(tx / TILE), gy = (int)(ty / TILE);
+    const int sx = (int)floorf(gd->x / TILE), sy = (int)floorf(gd->y / TILE);
+    const int gx = (int)floorf(tx / TILE),    gy = (int)floorf(ty / TILE);
 
     if (sx == gx && sy == gy) {          // same tile: steer straight at it
-        *out_dx = tx - fx;
-        *out_dy = ty - fy;
+        gd->path_valid = false;
+        *out_dx = tx - gd->x;
+        *out_dy = ty - gd->y;
         return true;
     }
 
-    // Two points is all a single step needs: where we are, and the next tile.
-    uint8_t px[2], py[2];
-    if (g_find_path(g, sx, sy, gx, gy, px, py, 2) < 2) return false;
+    int nx, ny;
+    if (gd->path_valid &&
+        gd->path_sx == sx && gd->path_sy == sy &&
+        gd->path_gx == gx && gd->path_gy == gy) {
+        nx = gd->path_nx;
+        ny = gd->path_ny;
+    } else {
+        // Two points is all a single step needs: where we are, and the next tile.
+        uint8_t px[2], py[2];
+        if (g_find_path(g, sx, sy, gx, gy, px, py, 2) < 2) {
+            gd->path_valid = false;
+            return false;
+        }
+        nx = px[1];
+        ny = py[1];
+        gd->path_sx    = (int8_t)sx;
+        gd->path_sy    = (int8_t)sy;
+        gd->path_gx    = (int8_t)gx;
+        gd->path_gy    = (int8_t)gy;
+        gd->path_nx    = (int8_t)nx;
+        gd->path_ny    = (int8_t)ny;
+        gd->path_valid = true;
+    }
 
-    *out_dx = (px[1] * TILE + TILE * 0.5f) - fx;
-    *out_dy = (py[1] * TILE + TILE * 0.5f) - fy;
+    *out_dx = (nx * TILE + TILE * 0.5f) - gd->x;
+    *out_dy = (ny * TILE + TILE * 0.5f) - gd->y;
     return true;
 }
 
@@ -53,7 +74,7 @@ static bool seek(const game_t *g, guard_t *gd, float tx, float ty, float speed, 
     if (ddx * ddx + ddy * ddy < 25.0f) return true;
 
     float dx, dy;
-    if (!step_dir(g, gd->x, gd->y, tx, ty, &dx, &dy)) return true;  // unreachable
+    if (!step_dir(g, gd, tx, ty, &dx, &dy)) return true;  // unreachable
 
     const float len = sqrtf(dx * dx + dy * dy);
     if (len < 0.001f) return true;
@@ -89,7 +110,7 @@ static void patrol(const game_t *g, guard_t *gd, float dt)
 
     // A sentry with a single post never advances; it just stands and scans.
     if (def->wp_count == 1) {
-        gd->facing = gd->facing + sinf(g->level_time * 1.4f) * dt * 1.5f;
+        gd->facing = wrap_angle(gd->facing + sinf(g->level_time * 1.4f) * dt * 1.5f);
         return;
     }
 

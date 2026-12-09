@@ -1,8 +1,5 @@
 #include "audio.h"
 
-#include <math.h>
-#include <string.h>
-
 #include "board.h"
 #include "synth.h"
 #include "driver/i2s_std.h"
@@ -17,7 +14,7 @@ static const char *TAG = "audio";
 
 #define SAMPLE_RATE   22050
 #define FRAMES        256          // ~11.6ms per write
-#define OUT_VOLUME    82.0f        // percent into the codec
+#define OUT_VOLUME    82           // percent into the codec
 
 #define PIN_I2S_MCLK  GPIO_NUM_16
 #define PIN_I2S_BCLK  GPIO_NUM_9
@@ -115,9 +112,12 @@ esp_err_t audio_init(void)
     esp_codec_dev_set_out_vol(s_dev, OUT_VOLUME);
 
     synth_init(SAMPLE_RATE);
-    s_ok = true;
     // Pinned to core 1 so audio never competes with the render loop on core 0.
-    xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, 5, NULL, 1);
+    if (xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, 5, NULL, 1) != pdPASS) {
+        ESP_LOGE(TAG, "audio task create failed");
+        return ESP_ERR_NO_MEM;
+    }
+    s_ok = true;
 
     ESP_LOGI(TAG, "ES8311 ready, %d Hz mono, synth running", SAMPLE_RATE);
     return ESP_OK;

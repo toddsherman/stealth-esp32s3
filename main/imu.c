@@ -57,19 +57,31 @@ void imu_poll(void)
 {
     if (!s_ok) return;
 
+    static int s_stale_run = 0;
+
     bool ready = false;
     if (qmi8658_is_data_ready(&s_dev, &ready) != ESP_OK) {
         tilt_fail(&s_tilt);
         return;
     }
-    if (!ready) return;          // not an error, just no new sample yet
+    if (!ready) {
+        // Accel runs at 250Hz (4ms) vs a ~50Hz loop (20ms), so a healthy sensor
+        // is ready every frame. A sustained STATUS0 == 0 run means the sensor
+        // is stuck, so decay tilt to neutral instead of holding it forever.
+        if (s_stale_run <= 3) s_stale_run++;
+        if (s_stale_run > 3) tilt_fail(&s_tilt);
+        return;
+    }
 
-    qmi8658_data_t d = {0};
-    if (qmi8658_read_sensor_data(&s_dev, &d) != ESP_OK) {
+    // Single 6-byte accel read instead of qmi8658_read_sensor_data() (3 I2C
+    // transactions for timestamp, accel+gyro, and temperature).
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    if (qmi8658_read_accel(&s_dev, &ax, &ay, &az) != ESP_OK) {
         tilt_fail(&s_tilt);
         return;
     }
-    tilt_sample(&s_tilt, d.accelX, d.accelY, d.accelZ);
+    s_stale_run = 0;
+    tilt_sample(&s_tilt, ax, ay, az);
 }
 
 void imu_level(void) { tilt_level(&s_tilt); }

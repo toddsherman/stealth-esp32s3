@@ -26,11 +26,17 @@ static void draw_floor(gfx_surf_t *s, const game_t *g)
     band_rows(s, &ty0, &ty1);
 
     // Faint lattice: gives the abstract space a sense of scale without
-    // competing with anything that matters.
+    // competing with anything that matters. Plotted directly into the band
+    // buffer to avoid ~160 per-dot gfx_fill_rect() calls each band.
+    const uint16_t dot = gfx_to_dev(COL_GRID);
     for (int ty = ty0; ty < ty1; ty++) {
+        const int ly = ty * TILE - s->oy;
+        if (ly < 0 || ly >= s->h) continue;
+        uint16_t *row = s->px + (size_t)ly * s->stride;
         for (int tx = 0; tx < GRID_W; tx++) {
             if (g->tiles[ty][tx] == T_WALL) continue;
-            gfx_fill_rect(s, tx * TILE, ty * TILE, 1, 1, COL_GRID);
+            const int lx = tx * TILE - s->ox;
+            if (lx >= 0 && lx < s->w) row[lx] = dot;
         }
     }
 }
@@ -111,8 +117,9 @@ static struct {
     uint32_t alpha;
 } s_cone[MAX_GUARDS];
 
-// Patrol routes, resolved to walkable tile paths. Like the cones these are
-// built once per frame because the frame is rasterised band by band.
+// Patrol routes, resolved to walkable tile paths. Walls and waypoint defs are
+// static per level, so cache by level pointer instead of re-running BFS on
+// every hold frame.
 #define ROUTE_MAX_PTS 128
 
 static struct {
@@ -120,8 +127,11 @@ static struct {
     int      n;
 } s_route[MAX_GUARDS];
 
+static const level_def_t *s_route_lvl = NULL;
+
 static void build_routes(const game_t *g)
 {
+    s_route_lvl = g->lvl;
     for (int i = 0; i < g->guard_count; i++) {
         const guard_def_t *def = g->guards[i].def;
         s_route[i].n = 0;
@@ -177,7 +187,11 @@ static void draw_routes(gfx_surf_t *s, const game_t *g)
 
 void game_render_prepare(const game_t *g)
 {
-    if (g->reveal_paths) build_routes(g);
+    if (g->reveal_paths && g->lvl != s_route_lvl) build_routes(g);
+
+    const float step  = GUARD_FOV / (float)(CONE_RAYS - 1);
+    const float cos_s = cosf(step);
+    const float sin_s = sinf(step);
 
     for (int i = 0; i < g->guard_count; i++) {
         const guard_t *gd = &g->guards[i];
@@ -187,15 +201,21 @@ void game_render_prepare(const game_t *g)
         s_cone[i].pts[n].y = gd->y;
         n++;
 
+        // Rotate the ray vector incrementally so each guard pays one cosf/sinf
+        // pair rather than evaluating trig for every ray.
         const float start = gd->facing - GUARD_FOV * 0.5f;
-        const float step  = GUARD_FOV / (float)(CONE_RAYS - 1);
+        float cs = cosf(start);
+        float sn = sinf(start);
 
         for (int r = 0; r < CONE_RAYS; r++) {
-            const float a = start + step * (float)r;
-            const float d = g_ray_march(g, gd->x, gd->y, a, GUARD_RANGE);
-            s_cone[i].pts[n].x = gd->x + cosf(a) * d;
-            s_cone[i].pts[n].y = gd->y + sinf(a) * d;
+            const float d = g_ray_march_dir(g, gd->x, gd->y, cs, sn, GUARD_RANGE);
+            s_cone[i].pts[n].x = gd->x + cs * d;
+            s_cone[i].pts[n].y = gd->y + sn * d;
             n++;
+
+            const float nc = cs * cos_s - sn * sin_s;
+            sn = sn * cos_s + cs * sin_s;
+            cs = nc;
         }
 
         s_cone[i].n = n;
@@ -320,7 +340,11 @@ static void draw_overlay(gfx_surf_t *s, const game_t *g)
         gfx_text_centered(s, PLAY_W / 2, 290, "HOLD TO SEE PATROLS", COL_TEXT, 2);
         gfx_text_centered(s, PLAY_W / 2, 316, "BUTTON FOR MENU", COL_TEXT_DIM, 2);
 
-        snprintf(buf, sizeof(buf), "PLAYING AS %s", g->initials);
+        if (g->start_level > 0) {
+            snprintf(buf, sizeof(buf), "%s - STAGE %d", g->initials, g->start_level + 1);
+        } else {
+            snprintf(buf, sizeof(buf), "PLAYING AS %s", g->initials);
+        }
         gfx_text_centered(s, PLAY_W / 2, 344, buf, COL_HOSTAGE, 2);
 
         if (fmodf(g->phase_t, 1.2f) < 0.7f) {

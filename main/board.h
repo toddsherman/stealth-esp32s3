@@ -22,6 +22,10 @@ extern "C" {
 #define LCD_V_RES        448
 #define LCD_HOST         SPI2_HOST
 #define LCD_BITS_PP      16
+#define LCD_BAND_H       112
+#define LCD_BAND_COUNT   (LCD_V_RES / LCD_BAND_H)
+#define LCD_BAND_PIXELS  (LCD_H_RES * LCD_BAND_H)
+#define LCD_BAND_BYTES   (LCD_BAND_PIXELS * sizeof(uint16_t))
 
 #define PIN_LCD_CS       GPIO_NUM_12
 #define PIN_LCD_PCLK     GPIO_NUM_11

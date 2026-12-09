@@ -82,18 +82,14 @@ static void detect_rev(void)
 
 static esp_err_t init_panel(void)
 {
-    // Max transfer = one full frame, so a whole framebuffer can go out in
-    // a single queued DMA transaction.
+    // Max transfer = one band, matching the internal-SRAM band buffers so the
+    // SPI driver does not over-allocate DMA descriptors for a full frame.
     const spi_bus_config_t bus_cfg = CO5300_PANEL_BUS_QSPI_CONFIG(
         PIN_LCD_PCLK, PIN_LCD_D0, PIN_LCD_D1, PIN_LCD_D2, PIN_LCD_D3,
-        LCD_H_RES * LCD_V_RES * sizeof(uint16_t));
+        LCD_BAND_BYTES);
     ESP_RETURN_ON_ERROR(spi_bus_initialize(LCD_HOST, &bus_cfg, SPI_DMA_CH_AUTO), TAG, "spi bus");
 
-    esp_lcd_panel_io_spi_config_t io_cfg = CO5300_PANEL_IO_QSPI_CONFIG(PIN_LCD_CS, NULL, NULL);
-    // The framebuffers live in PSRAM. Without this the SPI driver refuses to
-    // DMA from external RAM and instead tries to bounce the whole 322KB frame
-    // through internal RAM, which cannot be allocated.
-    io_cfg.flags.psram_dma_direct = 1;
+    const esp_lcd_panel_io_spi_config_t io_cfg = CO5300_PANEL_IO_QSPI_CONFIG(PIN_LCD_CS, NULL, NULL);
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &s_io),
                         TAG, "panel io");
 
@@ -138,7 +134,10 @@ esp_err_t board_init(void)
 esp_err_t board_set_brightness(uint8_t level)
 {
     if (!s_io) return ESP_ERR_INVALID_STATE;
-    return esp_lcd_panel_io_tx_param(s_io, 0x51, (uint8_t[]){level}, 1);
+    // QSPI panel IO uses 32-bit commands: opcode 0x02 in byte 3, command in byte 1
+    // (matching tx_param() in esp_lcd_co5300_spi.c).
+    const int cmd = (0x02 << 24) | (0x51 << 8);
+    return esp_lcd_panel_io_tx_param(s_io, cmd, (uint8_t[]){level}, 1);
 }
 
 board_rev_t              board_rev(void)   { return s_rev; }

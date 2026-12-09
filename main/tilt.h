@@ -24,11 +24,12 @@ extern "C" {
 #define TILT_SETTLE_SAMPLES 8
 
 typedef struct {
-    float ax, ay, az;       // filtered, m/s^2
-    float ref_x, ref_y;     // orientation treated as neutral
+    float ax, ay, az;             // filtered, m/s^2
+    float ref_x, ref_y, ref_z;    // orientation treated as neutral, m/s^2
+    float ref_ux, ref_uy, ref_uz; // unit reference gravity (cached in tilt_level)
     bool  levelled;
-    int   samples;          // good samples since reset, saturating
-    int   fail_run;         // consecutive failed reads
+    int   samples;                // good samples since reset, saturating
+    int   fail_run;               // consecutive failed reads
 } tilt_t;
 
 void tilt_reset(tilt_t *t);

@@ -80,6 +80,10 @@ void hud_build_input(game_input_t *in, const touch_state_t *ts,
                      float tilt_x, float tilt_y, bool menu_button,
                      game_t *g, float dt)
 {
+    // Cap dt so a stall cannot jump hold-to-reveal past its threshold or expire
+    // the recalibration toast in a single frame.
+    if (dt > 0.05f) dt = 0.05f;
+
     // Clear the whole struct, not field by field. The caller reuses one
     // game_input_t across every frame, so any flag left set from a previous
     // frame fires again. initials_done did exactly that: it stayed true after
@@ -278,81 +282,77 @@ void initials_render(gfx_surf_t *s, const game_t *g)
 #define ALERT_THICK  5
 
 #define HALF_PI  1.57079633f
-#define PI_F     3.14159265f
 
-// A run of `frac` of the arc from a0 toward a1, as a chain of small squares.
-// The frame is rasterised in bands, so most of any arc is discarded by the
-// bounding-box test before a single pixel is touched.
-static void arc_run(gfx_surf_t *s, float ccx, float ccy, float r,
-                    float a0, float a1, float frac, int t,
-                    uint16_t col, uint32_t alpha)
-{
-    if (frac <= 0.0f) return;
-    if (frac > 1.0f) frac = 1.0f;
-
-    if ((int)(ccy + r) + t < s->oy || (int)(ccy - r) - t > s->oy + s->h) return;
-
-    const int steps = (int)(fabsf(a1 - a0) * r) + 1;
-    const int n     = (int)((float)steps * frac + 0.5f);
-    for (int i = 0; i <= n; i++) {
-        const float a = a0 + (a1 - a0) * ((float)i / (float)steps);
-        gfx_blend_rect(s, (int)(ccx + cosf(a) * r) - t / 2,
-                          (int)(ccy + sinf(a) * r) - t / 2, t, t, col, alpha);
-    }
-}
-
+// Segments are strictly disjoint so no pixel is blended twice in a single pass
+// (neither at straight/arc joins nor across the left/right centre split), and
+// opposite edges mirror cleanly across the panel centre.
 static void trace_branch(gfx_surf_t *s, float len, bool right, int t,
                          uint16_t col, uint32_t alpha)
 {
-    const float R  = (float)SCREEN_CORNER_R;
-    const float x0 = (float)ALERT_INSET;
-    const float x1 = (float)(PLAY_W - ALERT_INSET);
-    const float y0 = (float)ALERT_INSET;
-    const float y1 = (float)(PLAY_H - ALERT_INSET);
-    const float cx = PLAY_W * 0.5f;
+    const int R     = SCREEN_CORNER_R;
+    const int cx    = PLAY_W / 2;
+    const int ccx_L = ALERT_INSET + R;
+    const int ccx_R = PLAY_W - ALERT_INSET - R;
+    const int ccy_T = ALERT_INSET + R;
+    const int ccy_B = PLAY_H - ALERT_INSET - R;
 
-    const float L1 = cx - (x0 + R);          // bottom centre to corner
-    const float LA = HALF_PI * R;            // one corner
-    const float L3 = (y1 - y0) - 2.0f * R;   // one side
-    const float dir = right ? 1.0f : -1.0f;
+    const int pad = ALERT_INSET - t / 2;
+    const int ro  = ccy_T - pad;
+    const int ri  = ro - t;
+
+    const float L1 = (float)(cx - ccx_L);          // bottom/top centre to corner
+    const float LA = HALF_PI * (float)R;           // one corner
+    const float L3 = (float)(ccy_B - ccy_T);       // one side
 
     float rem = len;
 
     // 1) outward along the bottom
-    float run = (rem < L1) ? rem : L1;
-    if (run > 0.0f) {
-        const float xa = right ? cx : (cx - run);
-        gfx_blend_rect(s, (int)xa, (int)y1 - t / 2, (int)run + 1, t, col, alpha);
+    {
+        const int max_px = right ? (ccx_R - cx) : (cx - ccx_L);
+        int run_px = (int)(rem + 0.5f);
+        if (run_px > max_px) run_px = max_px;
+        if (run_px > 0) {
+            const int x = right ? cx : (cx - run_px);
+            gfx_blend_rect(s, x, PLAY_H - pad - t, run_px, t, col, alpha);
+        }
     }
     rem -= L1;
     if (rem <= 0.0f) return;
 
     // 2) lower corner
-    arc_run(s, right ? (x1 - R) : (x0 + R), y1 - R, R,
-            HALF_PI, right ? 0.0f : PI_F, rem / LA, t, col, alpha);
+    gfx_arc_quadrant(s, right ? ccx_R : ccx_L, ccy_B, ri, ro,
+                     right ? 1 : -1, 1, false, rem / LA, col, alpha);
     rem -= LA;
     if (rem <= 0.0f) return;
 
     // 3) up the side
-    run = (rem < L3) ? rem : L3;
-    gfx_blend_rect(s, (int)(right ? x1 : x0) - t / 2, (int)((y1 - R) - run),
-                   t, (int)run + 1, col, alpha);
+    {
+        const int max_px = ccy_B - ccy_T;
+        int run_px = (int)(rem + 0.5f);
+        if (run_px > max_px) run_px = max_px;
+        if (run_px > 0) {
+            const int x = right ? (PLAY_W - pad - t) : pad;
+            gfx_blend_rect(s, x, ccy_B - run_px, t, run_px, col, alpha);
+        }
+    }
     rem -= L3;
     if (rem <= 0.0f) return;
 
     // 4) upper corner
-    arc_run(s, right ? (x1 - R) : (x0 + R), y0 + R, R,
-            right ? 0.0f : PI_F, right ? -HALF_PI : (PI_F + HALF_PI),
-            rem / LA, t, col, alpha);
+    gfx_arc_quadrant(s, right ? ccx_R : ccx_L, ccy_T, ri, ro,
+                     right ? 1 : -1, -1, true, rem / LA, col, alpha);
     rem -= LA;
     if (rem <= 0.0f) return;
 
     // 5) inward along the top, toward the meeting point
-    run = (rem < L1) ? rem : L1;
     {
-        const float xa = right ? (x1 - R) : (x0 + R);
-        const float xl = (dir > 0.0f) ? (xa - run) : xa;
-        gfx_blend_rect(s, (int)xl, (int)y0 - t / 2, (int)run + 1, t, col, alpha);
+        const int max_px = right ? (ccx_R - cx) : (cx - ccx_L);
+        int run_px = (int)(rem + 0.5f);
+        if (run_px > max_px) run_px = max_px;
+        if (run_px > 0) {
+            const int x = right ? (ccx_R - run_px) : ccx_L;
+            gfx_blend_rect(s, x, pad, run_px, t, col, alpha);
+        }
     }
 }
 

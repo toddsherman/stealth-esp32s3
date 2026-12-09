@@ -1,5 +1,6 @@
 #include "gfx.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -58,10 +59,18 @@ void gfx_blend_rect(gfx_surf_t *s, int x, int y, int w, int h, uint16_t c, uint3
     clip_span(s, &x, &w);
     if (w <= 0 || h <= 0) return;
 
+    // Hoist foreground channel unpack & multiply out of the pixel loop; kept
+    // bit-identical to gfx_blend() so wide spans avoid redundant per-pixel math.
+    const uint32_t fa    = (((uint32_t)c | ((uint32_t)c << 16)) & 0x07E0F81FU) * a;
+    const uint32_t inv_a = GFX_ALPHA_MAX - a;
+
     for (int r = 0; r < h; r++) {
         uint16_t *p = s->px + (size_t)(y + r) * s->stride + x;
         for (int i = 0; i < w; i++) {
-            p[i] = gfx_to_dev(gfx_blend(c, gfx_from_dev(p[i]), a));
+            const uint32_t bg = gfx_from_dev(p[i]);
+            const uint32_t b  = (bg | (bg << 16)) & 0x07E0F81FU;
+            const uint32_t o  = ((fa + b * inv_a) >> 5) & 0x07E0F81FU;
+            p[i] = gfx_to_dev((uint16_t)(o | (o >> 16)));
         }
     }
 }
@@ -79,8 +88,13 @@ void gfx_rect_frame(gfx_surf_t *s, int x, int y, int w, int h, int t, uint16_t c
 void gfx_fill_circle(gfx_surf_t *s, int cx, int cy, int r, uint16_t c)
 {
     if (r <= 0) return;
+    int dy0 = -r, dy1 = r;
+    const int top = s->oy - cy, bot = s->oy + s->h - 1 - cy;
+    if (dy0 < top) dy0 = top;
+    if (dy1 > bot) dy1 = bot;
+
     const int r2 = r * r;
-    for (int dy = -r; dy <= r; dy++) {
+    for (int dy = dy0; dy <= dy1; dy++) {
         const int dx = (int)(__builtin_sqrtf((float)(r2 - dy * dy)));
         gfx_fill_rect(s, cx - dx, cy + dy, 2 * dx + 1, 1, c);
     }
@@ -88,9 +102,14 @@ void gfx_fill_circle(gfx_surf_t *s, int cx, int cy, int r, uint16_t c)
 
 void gfx_blend_circle(gfx_surf_t *s, int cx, int cy, int r, uint16_t c, uint32_t a)
 {
-    if (r <= 0) return;
+    if (r <= 0 || a == 0) return;
+    int dy0 = -r, dy1 = r;
+    const int top = s->oy - cy, bot = s->oy + s->h - 1 - cy;
+    if (dy0 < top) dy0 = top;
+    if (dy1 > bot) dy1 = bot;
+
     const int r2 = r * r;
-    for (int dy = -r; dy <= r; dy++) {
+    for (int dy = dy0; dy <= dy1; dy++) {
         const int dx = (int)(__builtin_sqrtf((float)(r2 - dy * dy)));
         gfx_blend_rect(s, cx - dx, cy + dy, 2 * dx + 1, 1, c, a);
     }
@@ -120,6 +139,80 @@ void gfx_ring(gfx_surf_t *s, int cx, int cy, int r, int t, uint16_t c, uint32_t 
         } else {
             gfx_blend_rect(s, cx - outer, cy + dy, 2 * outer + 1, 1, c, a);
         }
+    }
+}
+
+void gfx_arc_quadrant(gfx_surf_t *s, int ccx, int ccy, int ri, int ro,
+                      int qx, int qy, bool sweep_from_horiz, float frac,
+                      uint16_t c, uint32_t a)
+{
+    if (a == 0 || ro <= 0 || ro <= ri || frac <= 0.0f) return;
+    if (ri < 0) ri = 0;
+    if (frac > 1.0f) frac = 1.0f;
+
+    int py0 = (qy > 0) ? ccy : (ccy - ro);
+    int py1 = (qy > 0) ? (ccy + ro - 1) : (ccy - 1);
+    if (py0 < s->oy) py0 = s->oy;
+    if (py1 > s->oy + s->h - 1) py1 = s->oy + s->h - 1;
+    if (py0 > py1) return;
+
+    // Evaluate trig once per arc instead of per scanline. Using 1.57079625f
+    // (one ULP below pi/2) keeps cosf(theta) strictly positive for frac < 1.
+    bool partial = (frac < 1.0f);
+    float sn = 0.0f, cs = 1.0f, slope = 0.0f;
+    if (partial) {
+        const float theta = frac * 1.57079625f;
+        sn = sinf(theta);
+        cs = cosf(theta);
+        if (sn <= 0.0f) return;
+        if (cs <= 0.0f) {
+            partial = false;
+        } else {
+            slope = sweep_from_horiz ? (cs / sn) : (sn / cs);
+        }
+    }
+
+    const float ri2 = (float)(ri * ri);
+    const float ro2 = (float)(ro * ro);
+
+    for (int py = py0; py <= py1; py++) {
+        // Pixel-centre distances from the quadrant corner (ccx, ccy). Half-pixel
+        // centres keep left/right and top/bottom quadrants strictly mirror-symmetric
+        // and guarantee exact flush joins with the adjacent straight segments.
+        const float u = (qy > 0) ? ((float)(py - ccy) + 0.5f)
+                                 : ((float)(ccy - 1 - py) + 0.5f);
+        const float u2 = u * u;
+        const float rem_o = ro2 - u2;
+        if (rem_o <= 0.25f) continue;
+
+        int d_max = (int)(__builtin_sqrtf(rem_o) - 0.5f);
+        const float rem_i = ri2 - u2;
+        int d_min = (rem_i > 0.25f) ? ((int)(__builtin_sqrtf(rem_i) - 0.5f) + 1) : 0;
+        if (d_min > d_max) continue;
+
+        if (partial) {
+            if (sweep_from_horiz) {
+                // Keep pixels with atan2(u, d + 0.5) <= theta => (d + 0.5)*sn >= u*cs.
+                if (u * cs > ((float)d_max + 0.5f) * sn) continue;
+                if (u * cs > ((float)d_min + 0.5f) * sn) {
+                    const float bound = u * slope - 0.5f;
+                    int lo = (int)bound;
+                    if ((float)lo < bound) lo++;
+                    d_min = lo;
+                }
+            } else {
+                // Keep pixels with atan2(d + 0.5, u) <= theta => (d + 0.5)*cs <= u*sn.
+                if (u * sn < ((float)d_min + 0.5f) * cs) continue;
+                if (u * sn < ((float)d_max + 0.5f) * cs) {
+                    d_max = (int)(u * slope - 0.5f);
+                }
+            }
+            if (d_min > d_max) continue;
+        }
+
+        const int w  = d_max - d_min + 1;
+        const int x0 = (qx > 0) ? (ccx + d_min) : (ccx - 1 - d_max);
+        gfx_blend_rect(s, x0, py, w, 1, c, a);
     }
 }
 
@@ -171,17 +264,31 @@ void gfx_polyline_a(gfx_surf_t *s, const gfx_pt_t *pts, int n, uint16_t c, uint3
 {
     if (n < 2 || a == 0) return;
 
+    const bool closed = ((int)pts[n - 1].x == (int)pts[0].x &&
+                         (int)pts[n - 1].y == (int)pts[0].y);
     bool first = true;
     for (int i = 0; i + 1 < n; i++) {
         int x0 = (int)pts[i].x,     y0 = (int)pts[i].y;
         const int x1 = (int)pts[i + 1].x, y1 = (int)pts[i + 1].y;
 
+        // Bresenham steps y monotonically between y0 and y1, so a segment whose
+        // vertical span misses this band cannot touch any pixel in it. Clear
+        // `first` so the following segment still skips the shared vertex.
+        const int miny = (y0 < y1) ? y0 : y1;
+        const int maxy = (y0 > y1) ? y0 : y1;
+        if (maxy < s->oy || miny >= s->oy + s->h) {
+            first = false;
+            continue;
+        }
+
         int dx =  abs(x1 - x0), sx = (x0 < x1) ? 1 : -1;
         int dy = -abs(y1 - y0), sy = (y0 < y1) ? 1 : -1;
         int err = dx + dy;
 
+        const bool skip_end = closed && (i + 2 == n);
         bool skip = !first;   // this vertex was already drawn by the last segment
         for (;;) {
+            if (skip_end && x0 == x1 && y0 == y1) break;
             if (!skip) blend_px(s, x0, y0, c, a);
             skip = false;
             if (x0 == x1 && y0 == y1) break;
@@ -246,6 +353,11 @@ void gfx_blend_poly(gfx_surf_t *s, const gfx_pt_t *pts, int n, uint16_t c, uint3
 int gfx_text(gfx_surf_t *s, int x, int y, const char *str, uint16_t c, int scale)
 {
     if (scale < 1) scale = 1;
+    // Reject strings completely above or below the current band before walking
+    // any glyph bitmaps, while preserving the exact advance-width return value.
+    if (y + 7 * scale <= s->oy || y >= s->oy + s->h) {
+        return (int)strlen(str) * 6 * scale;
+    }
     const int start = x;
 
     for (const char *p = str; *p; p++) {
@@ -269,6 +381,7 @@ int gfx_text(gfx_surf_t *s, int x, int y, const char *str, uint16_t c, int scale
 
 int gfx_text_w(const char *str, int scale)
 {
+    if (!str || !*str) return 0;
     if (scale < 1) scale = 1;
     return (int)strlen(str) * 6 * scale - scale;
 }

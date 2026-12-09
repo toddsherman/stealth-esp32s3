@@ -38,12 +38,12 @@
 
 static const char *TAG = "stealth";
 
-#define BAND_H      112
-#define BAND_COUNT  (LCD_V_RES / BAND_H)          // 448 / 112 = 4
-#define BAND_PIXELS (LCD_H_RES * BAND_H)
-#define BAND_BYTES  (BAND_PIXELS * sizeof(uint16_t))
+_Static_assert(LCD_V_RES % LCD_BAND_H == 0, "band height must divide the panel height");
 
-_Static_assert(LCD_V_RES % BAND_H == 0, "band height must divide the panel height");
+static uint32_t fnv_u32(uint32_t h, uint32_t v)
+{
+    return (h ^ v) * 16777619u;
+}
 
 static uint16_t         *s_band[2];
 static SemaphoreHandle_t s_flush_done;
@@ -61,16 +61,16 @@ static bool IRAM_ATTR on_trans_done(esp_lcd_panel_io_handle_t io,
 static esp_err_t alloc_bands(void)
 {
     for (int i = 0; i < 2; i++) {
-        s_band[i] = heap_caps_aligned_alloc(64, BAND_BYTES,
+        s_band[i] = heap_caps_aligned_alloc(64, LCD_BAND_BYTES,
                                             MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (!s_band[i]) {
-            ESP_LOGE(TAG, "band buffer %d alloc failed (%u bytes)", i, (unsigned)BAND_BYTES);
+            ESP_LOGE(TAG, "band buffer %d alloc failed (%u bytes)", i, (unsigned)LCD_BAND_BYTES);
             return ESP_ERR_NO_MEM;
         }
-        memset(s_band[i], 0, BAND_BYTES);
+        memset(s_band[i], 0, LCD_BAND_BYTES);
     }
     ESP_LOGI(TAG, "band buffers: 2 x %u bytes internal DMA (%d bands of %d rows)",
-             (unsigned)BAND_BYTES, BAND_COUNT, BAND_H);
+             (unsigned)LCD_BAND_BYTES, LCD_BAND_COUNT, LCD_BAND_H);
     return ESP_OK;
 }
 
@@ -92,15 +92,28 @@ void app_main(void)
     if (button_init() != ESP_OK) {
         ESP_LOGW(TAG, "continuing without the menu button");
     }
-    // Fingerprint the stage table so records cannot outlive the maps they
-    // were set on. Cheap FNV-1a over every row of every stage.
+    // Fingerprint the stage table so records and progress cannot outlive the
+    // maps, bomb counts, or guard patrols they were earned on.
     uint32_t set_id = 2166136261u;
     for (int i = 0; i < level_count(); i++) {
         const level_def_t *L = level_get(i);
         for (int r = 0; r < GRID_H; r++) {
             for (const char *c = L->rows[r]; c && *c; c++) {
-                set_id = (set_id ^ (uint32_t)(unsigned char)*c) * 16777619u;
+                set_id = fnv_u32(set_id, (uint32_t)(unsigned char)*c);
             }
+        }
+        set_id = fnv_u32(set_id, L->bombs);
+        set_id = fnv_u32(set_id, L->guard_count);
+        for (int g = 0; g < L->guard_count && g < MAX_GUARDS; g++) {
+            const guard_def_t *gd = &L->guards[g];
+            set_id = fnv_u32(set_id, gd->wp_count);
+            for (int w = 0; w < gd->wp_count && w < MAX_WAYPOINTS; w++) {
+                set_id = fnv_u32(set_id, gd->wx[w]);
+                set_id = fnv_u32(set_id, gd->wy[w]);
+            }
+            set_id = fnv_u32(set_id, gd->cycle ? 1u : 0u);
+            const float dwell = gd->dwell > 0.0f ? gd->dwell : 0.0f;
+            set_id = fnv_u32(set_id, (uint32_t)(dwell * 100.0f + 0.5f));
         }
     }
     if (scores_init(set_id) != ESP_OK) {
@@ -121,17 +134,24 @@ void app_main(void)
     game_init(&game);
     hud_reset();
 
-    // Start the initials screen on whoever played last.
+    // Start the initials screen on whoever played last, and resume at the
+    // furthest unlocked stage.
     scores_load_initials(game.initials);
-    ESP_LOGI(TAG, "%d stages, last player \"%s\"", level_count(), game.initials);
+    int prog = scores_load_progress();
+    if (prog < 0) prog = 0;
+    if (level_count() > 0 && prog >= level_count()) prog = level_count() - 1;
+    game.start_level = prog;
+    ESP_LOGI(TAG, "%d stages, last player \"%s\", resume stage %d",
+             level_count(), game.initials, game.start_level + 1);
 
     touch_state_t touch = {0};
     game_input_t  input = {0};
 
-    int64_t  prev_us  = esp_timer_get_time();
-    float    fps      = 0.0f;
-    uint32_t frame_us = 0;
-    int      cur      = 0;
+    int64_t  prev_us     = esp_timer_get_time();
+    float    fps         = 0.0f;
+    uint32_t frame_us    = 0;
+    int      cur         = 0;
+    bool     first_frame = true;
 
     ESP_LOGI(TAG, "entering game loop");
 
@@ -139,7 +159,16 @@ void app_main(void)
         const int64_t now_us = esp_timer_get_time();
         float dt = (float)(now_us - prev_us) / 1000000.0f;
         prev_us = now_us;
-        if (dt > 0.0f) fps = fps * 0.9f + (1.0f / dt) * 0.1f;
+        // Skip frame 0 (only measures boot-to-loop overhead) so the FPS EMA
+        // does not spike on startup.
+        if (first_frame) {
+            first_frame = false;
+        } else if (dt > 0.001f) {
+            const float inst = 1.0f / dt;
+            fps = (fps > 0.0f) ? (fps * 0.9f + inst * 0.1f) : inst;
+        }
+        if (dt < 0.0f) dt = 0.0f;
+        if (dt > 0.05f) dt = 0.05f;
 
         touch_poll(&touch, (uint32_t)(now_us / 1000));
         imu_poll();
@@ -176,6 +205,10 @@ void app_main(void)
                                         "CAUGHT", "CLEAR", "WIN" };
             ESP_LOGI(TAG, "phase %s -> %s (stage %d)",
                      PN[phase_before], PN[game.phase], game.level_idx + 1);
+            if (game.phase == GS_WIN) {
+                game.start_level = 0;
+                scores_save_progress(0);
+            }
         }
 
         // Drain the simulation's one-shot events into sound.
@@ -201,6 +234,11 @@ void app_main(void)
                 game.rec_centis = 0;
                 game.rec_who[0] = '\0';
             }
+            if (game.level_idx + 1 < level_count() &&
+                game.level_idx + 1 > game.start_level) {
+                game.start_level = game.level_idx + 1;
+                scores_save_progress(game.start_level);
+            }
             ESP_LOGI(TAG, "stage %d cleared in %.2fs; record %.2fs by %s%s",
                      game.level_idx + 1, (double)game.level_time,
                      (double)(game.rec_centis / 100.0f), game.rec_who,
@@ -218,14 +256,15 @@ void app_main(void)
 
         game_render_prepare(&game);
 
-        for (int b = 0; b < BAND_COUNT; b++) {
+        int64_t wait_us = 0;
+        for (int b = 0; b < LCD_BAND_COUNT; b++) {
             gfx_surf_t surf = {
                 .px     = s_band[cur],
                 .w      = LCD_H_RES,
-                .h      = BAND_H,
+                .h      = LCD_BAND_H,
                 .stride = LCD_H_RES,
                 .ox     = 0,
-                .oy     = b * BAND_H,
+                .oy     = b * LCD_BAND_H,
             };
 
             // Every draw call clips to the surface, so rendering the whole
@@ -240,13 +279,15 @@ void app_main(void)
             // permanently with no way back. A band period is ~5ms; 250ms means
             // something is genuinely wrong, and pressing on costs at worst one
             // torn band rather than a dead device.
+            const int64_t t_wait = esp_timer_get_time();
             if (xSemaphoreTake(s_flush_done, pdMS_TO_TICKS(250)) != pdTRUE) {
                 ESP_LOGW(TAG, "panel flush timed out on band %d, continuing", b);
             }
+            wait_us += esp_timer_get_time() - t_wait;
 
             const esp_err_t derr = esp_lcd_panel_draw_bitmap(
-                board_panel(), 0, b * BAND_H,
-                LCD_H_RES, (b + 1) * BAND_H, s_band[cur]);
+                board_panel(), 0, b * LCD_BAND_H,
+                LCD_H_RES, (b + 1) * LCD_BAND_H, s_band[cur]);
             if (derr != ESP_OK) {
                 // No transfer was queued, so no callback will arrive. Hand the
                 // token back or the next wait blocks on a completion that can
@@ -283,6 +324,10 @@ void app_main(void)
                      (unsigned)uxTaskGetStackHighWaterMark(NULL));
         }
 
-        vTaskDelay(1);   // let the idle task run; the last band is still flying
+        // Yield to IDLE0 so the task WDT stays fed on CPU-bound frames; when we
+        // already blocked >=1ms waiting on SPI DMA, IDLE0 has already run.
+        if (wait_us < 1000) {
+            vTaskDelay(1);
+        }
     }
 }
